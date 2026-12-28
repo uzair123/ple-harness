@@ -15,8 +15,8 @@
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
-works in the task container through four built-in tools (`bash`, `read_file`,
-`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
+works in the task container through five built-in tools (`bash`, `read_file`,
+`read_image`, `write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
 provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
@@ -29,7 +29,10 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -38,6 +41,7 @@ import types
 from typing import Any
 
 import openai
+from PIL import Image, ImageDraw, ImageFont
 import taskbridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -59,12 +63,30 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = 30_000
+TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "14000"))
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_IMAGES = 6
+# Batch compaction target: after trimming old results, keep compacting into a
+# notes summary if the prompt is still above COMPACT_REARM_RATIO * threshold so
+# subsequent turns do not trim 1-2 items per turn and break prefix caching.
+COMPACT_REARM_RATIO = 0.80
+COMPACT_MIN_KEEP_RESULTS = 6
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff")
+IMAGE_CROP_PAD = 0.02
+IMAGE_TILE_OVERLAP = 0.10
+IMAGE_MAX_DIM = 1600
+IMAGE_MAX_TILES = 12
+IMAGE_MAX_PNG_BYTES = 1_500_000
+IMAGE_EST_TOKENS = 1000
+IMAGE_UNSUPPORTED = re.compile(
+    r"image_url|input_image|does not support images?|vision|multimodal"
+    r"|images? (?:are |is )?not supported|unsupported.{0,30}image",
+    re.I,
+)
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -130,21 +152,31 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file, read_image, write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
+- For drawings, diagrams, or image files, use read_image instead of decoding pixels with bash (for PDFs, render \
+pages to PNG with bash first, then call read_image). Never read small digits or dense tables from a full-sheet \
+overview: use grid (overlapping tiles, e.g. [3, 2]) to cover the whole sheet without missing anything, and tight \
+crop boxes (using the edge ruler ticks) to transcribe numbers accurately, then cross-check totals against the overview.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself. Never \
+ignore or skip a failing check or validator—fix its API call or the underlying issue so it runs cleanly.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
+- Before you finish, run a final self-audit:
+  1. Re-read the task prompt and confirm every requirement, constraint, scenario, and deliverable is covered.
+  2. Cross-check key numbers, units, tags, and identifiers so all output files match each other consistently.
+  3. On feasibility-gated or limit-checked designs, keep practical safety margin instead of hugging 99-100% utilization.
+  4. Re-open every deliverable and re-run your verification script after your last edit.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+Only answer without calling a tool when the work is completely done and verified (never send a progress update such \
+as "I will read X next" without calling the tool). Return a short summary of what you delivered (the path of each \
+file) and the key results. That answer is graded together with your files."""
 
 MCP_DIRECT = """
 
@@ -211,6 +243,54 @@ TOOLS = [
         path={"type": "string"},
     ),
     tool(
+        "read_image",
+        "View an image file (PNG, JPEG, WebP, GIF, BMP, TIFF) from the task"
+        " container. Full-sheet overviews include a 0.0-1.0 ruler border so"
+        " you can locate regions cleanly. Because dense sheets are downsampled"
+        " by vision models, use grid (e.g. [3, 2] overlapping tiles) for full"
+        " coverage and crop ([x0, y0, x1, y1], automatically padded +2%) to"
+        " read small tables, dimensions, or notes verbatim.",
+        ["path"],
+        path={"type": "string"},
+        crop={
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 4,
+            "maxItems": 4,
+            "description": (
+                "Optional normalized box [x0, y0, x1, y1] in 0.0-1.0"
+                " coordinates (left, top, right, bottom). Padded by +2% per"
+                " side automatically."
+            ),
+        },
+        grid={
+            "type": "array",
+            "items": {"type": "integer"},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": (
+                "Optional [cols, rows] to return overlapping tiles (10%"
+                " overlap) covering the whole image (or cropped region)."
+                " Each axis 1..4, max 12 tiles."
+            ),
+        },
+        ruler={
+            "type": "boolean",
+            "description": (
+                "Draw a 0.0-1.0 coordinate ruler border outside the image"
+                " (default true for a single full-sheet overview, false"
+                " otherwise)."
+            ),
+        },
+        max_dim={
+            "type": "integer",
+            "description": (
+                "Maximum width or height in pixels per returned image"
+                " (default 1600, range 256..2400)."
+            ),
+        },
+    ),
+    tool(
         "write_file",
         "Create or overwrite a file in the task container; parent directories"
         " are created.",
@@ -274,6 +354,214 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
       f"{text[:head]}\n[... {len(text) - limit} characters cut"
       f" ...]\n{text[-(limit - head):]}"
   )
+
+
+def normalize_crop(
+    crop: Any, pad: float = IMAGE_CROP_PAD
+) -> tuple[float, float, float, float]:
+  """Validates a normalized `[x0, y0, x1, y1]` box and pads it safely."""
+  if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+    raise ValueError("crop must be a list of 4 numbers [x0, y0, x1, y1]")
+  vals = []
+  for v in crop:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+      raise ValueError("crop coordinates must be numbers in 0.0..1.0")
+    fv = float(v)
+    if not math.isfinite(fv):
+      raise ValueError("crop coordinates must be finite numbers")
+    vals.append(fv)
+  x0, y0, x1, y1 = vals
+  if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+    raise ValueError("crop must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+  return (
+      max(0.0, x0 - pad),
+      max(0.0, y0 - pad),
+      min(1.0, x1 + pad),
+      min(1.0, y1 + pad),
+  )
+
+
+def tile_boxes(
+    cols: int,
+    rows: int,
+    overlap: float = IMAGE_TILE_OVERLAP,
+    base: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+) -> list[tuple[int, int, tuple[float, float, float, float]]]:
+  """Computes overlapping `[x0, y0, x1, y1]` tile boxes inside `base`."""
+  bx0, by0, bx1, by1 = base
+  bw, bh = bx1 - bx0, by1 - by0
+  step_x, step_y = bw / cols, bh / rows
+  pad_x = step_x * (overlap / 2.0) if cols > 1 else 0.0
+  pad_y = step_y * (overlap / 2.0) if rows > 1 else 0.0
+  boxes = []
+  for r in range(rows):
+    for c in range(cols):
+      x0 = max(bx0, bx0 + c * step_x - pad_x)
+      y0 = max(by0, by0 + r * step_y - pad_y)
+      x1 = min(bx1, bx0 + (c + 1) * step_x + pad_x)
+      y1 = min(by1, by0 + (r + 1) * step_y + pad_y)
+      boxes.append((c, r, (x0, y0, x1, y1)))
+  return boxes
+
+
+def _load_ruler_font(size: int) -> Any:
+  """Returns a crisp default font, falling back safely on older Pillow."""
+  try:
+    return ImageFont.load_default(size=size)
+  except TypeError:
+    return ImageFont.load_default()
+
+
+def add_ruler_border(
+    img: Image.Image, box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+) -> Image.Image:
+  """Adds a white coordinate ruler border around `img` without covering it."""
+  w, h = img.size
+  left_m, top_m, right_m, bottom_m = 42, 26, 18, 16
+  canvas = Image.new("RGB", (w + left_m + right_m, h + top_m + bottom_m), "white")
+  canvas.paste(img, (left_m, top_m))
+  draw = ImageDraw.Draw(canvas)
+  font = _load_ruler_font(12)
+  bx0, by0, bx1, by1 = box
+  # Outer frame around the image pixels
+  draw.rectangle(
+      [left_m - 1, top_m - 1, left_m + w, top_m + h],
+      outline=(120, 120, 120),
+      width=1,
+  )
+  steps = 10
+  for i in range(steps + 1):
+    t = i / steps
+    x = left_m + round(t * (w - 1))
+    y = top_m + round(t * (h - 1))
+    lx = bx0 + t * (bx1 - bx0)
+    ly = by0 + t * (by1 - by0)
+    tick = 6 if i % 2 == 0 else 4
+    # Top ticks & labels
+    draw.line([(x, top_m - 1 - tick), (x, top_m - 1)], fill=(40, 40, 40), width=1)
+    draw.line([(x, top_m + h), (x, top_m + h + tick)], fill=(150, 150, 150), width=1)
+    if i % 2 == 0 or steps <= 5:
+      label = f"{lx:.2f}" if (bx1 - bx0) < 0.99 else f"{lx:.1f}"
+      draw.text((x - 10, 4), label, fill=(20, 20, 20), font=font)
+    # Left ticks & labels
+    draw.line([(left_m - 1 - tick, y), (left_m - 1, y)], fill=(40, 40, 40), width=1)
+    draw.line([(left_m + w, y), (left_m + w + tick, y)], fill=(150, 150, 150), width=1)
+    if i % 2 == 0 or steps <= 5:
+      label = f"{ly:.2f}" if (by1 - by0) < 0.99 else f"{ly:.1f}"
+      draw.text((4, max(top_m - 4, y - 7)), label, fill=(20, 20, 20), font=font)
+  return canvas
+
+
+def to_rgb(img: Image.Image) -> Image.Image:
+  """Converts any Pillow image mode to RGB (flattening alpha onto white)."""
+  if img.mode == "RGB":
+    return img
+  if img.mode in ("RGBA", "LA") or (
+      img.mode == "P" and "transparency" in img.info
+  ):
+    rgba = img.convert("RGBA")
+    bg = Image.new("RGB", rgba.size, "white")
+    bg.paste(rgba, mask=rgba.split()[3])
+    return bg
+  return img.convert("RGB")
+
+
+def encode_image(img: Image.Image) -> tuple[str, str]:
+  """Encodes `img` as base64 PNG (or JPEG if the PNG exceeds size cap)."""
+  buf = io.BytesIO()
+  img.save(buf, format="PNG", optimize=True)
+  raw = buf.getvalue()
+  mime = "image/png"
+  if len(raw) > IMAGE_MAX_PNG_BYTES:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90, optimize=True)
+    raw = buf.getvalue()
+    mime = "image/jpeg"
+  return mime, base64.b64encode(raw).decode("ascii")
+
+
+def render_image_views(
+    data: bytes,
+    path: str,
+    crop: Any = None,
+    grid: Any = None,
+    ruler: bool | None = None,
+    max_dim: int = IMAGE_MAX_DIM,
+) -> tuple[str, list[dict[str, Any]]]:
+  """Loads `data`, creates requested overview/crop/grid views, and encodes them."""
+  if isinstance(max_dim, bool) or not isinstance(max_dim, int):
+    raise ValueError("max_dim must be an integer")
+  limit = max(256, min(2400, max_dim))
+  with Image.open(io.BytesIO(data)) as src:
+    orig_format = src.format or "unknown"
+    rgb = to_rgb(src)
+  orig_w, orig_h = rgb.size
+  base = normalize_crop(crop) if crop is not None else (0.0, 0.0, 1.0, 1.0)
+  if grid is not None:
+    if (
+        not isinstance(grid, (list, tuple))
+        or len(grid) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in grid)
+    ):
+      raise ValueError("grid must be [cols, rows] integers")
+    cols, rows = grid
+    if cols < 1 or rows < 1 or cols > 4 or rows > 4 or cols * rows > IMAGE_MAX_TILES:
+      raise ValueError(
+          f"grid axes must be 1..4 with at most {IMAGE_MAX_TILES} tiles"
+      )
+    views = tile_boxes(cols, rows, base=base)
+  else:
+    views = [(0, 0, base)]
+
+  use_ruler = (crop is None and grid is None) if ruler is None else bool(ruler)
+  lines = [
+      f"Opened {path} ({orig_format}, {orig_w}x{orig_h} px, {len(data)} bytes)."
+  ]
+  if crop is not None:
+    lines.append(
+        "Padded crop (+2%): "
+        f"[{base[0]:.3f}, {base[1]:.3f}, {base[2]:.3f}, {base[3]:.3f}]."
+    )
+  if grid is not None:
+    lines.append(
+        f"Returning {len(views)} overlapping tiles ({grid[0]}x{grid[1]},"
+        f" {int(IMAGE_TILE_OVERLAP * 100)}% overlap):"
+    )
+  parts: list[dict[str, Any]] = []
+  for idx, (c, r, box) in enumerate(views, 1):
+    x0 = max(0, min(orig_w - 1, int(math.floor(box[0] * orig_w))))
+    y0 = max(0, min(orig_h - 1, int(math.floor(box[1] * orig_h))))
+    x1 = max(x0 + 1, min(orig_w, int(math.ceil(box[2] * orig_w))))
+    y1 = max(y0 + 1, min(orig_h, int(math.ceil(box[3] * orig_h))))
+    view = rgb.crop((x0, y0, x1, y1))
+    vw, vh = view.size
+    if max(vw, vh) > limit:
+      scale = limit / max(vw, vh)
+      view = view.resize(
+          (max(1, round(vw * scale)), max(1, round(vh * scale))),
+          Image.Resampling.LANCZOS,
+      )
+    if use_ruler:
+      view = add_ruler_border(view, box=box)
+    mime, b64 = encode_image(view)
+    label = (
+        f"Image {idx}/{len(views)}"
+        + (f" tile (col {c + 1}/{grid[0]}, row {r + 1}/{grid[1]})" if grid else "")
+        + f" box=[{box[0]:.3f}, {box[1]:.3f}, {box[2]:.3f}, {box[3]:.3f}]"
+        f" ({x1 - x0}x{y1 - y0} src px -> {view.size[0]}x{view.size[1]} sent px)"
+    )
+    lines.append(label)
+    parts.append({"type": "text", "text": label})
+    parts.append(
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+    )
+  if crop is None and grid is None:
+    lines.append(
+        "Note: dense drawings are downsampled. Call read_image with"
+        " grid=[3, 2] for full coverage or crop=[x0, y0, x1, y1] (read from"
+        " the ruler border) to transcribe small tables or digits accurately."
+    )
+  return "\n".join(lines), parts
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -482,6 +770,13 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      marked_list = list(content)
+      marked_list[-1] = {
+          **marked_list[-1],
+          "cache_control": {"type": "ephemeral"},
+      }
+      out[i] = {**m, "content": marked_list}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -510,7 +805,21 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        conv = []
+        for part in content:
+          if part.get("type") == "text":
+            conv.append({"type": "input_text", "text": part["text"]})
+          elif part.get("type") == "image_url":
+            conv.append({
+                "type": "input_image",
+                "image_url": part["image_url"]["url"],
+            })
+          else:
+            conv.append(part)
+        content = conv
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -818,6 +1127,9 @@ class Agent:
     self.effort = {"reasoning_effort": EFFORT}
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    # False once an endpoint rejects image content blocks (text-only model)
+    self.vision = True
+    self._pending_images: list[dict[str, Any]] = []
     self.finish_margin = FINISH_MARGIN_SEC
 
   async def run(self) -> str:
@@ -896,6 +1208,7 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      self._pending_images = []
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -913,6 +1226,11 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self._pending_images:
+        self.messages.append(
+            {"role": "user", "content": self._pending_images}
+        )
+        self._pending_images = []
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1148,8 +1466,31 @@ class Agent:
         self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
+        or self.drop_images(error)
         or self.shrink_output(error)
     )
+
+  def drop_images(self, error: str) -> bool:
+    """Disables image blocks if an endpoint refuses multimodal input."""
+    if not self.vision or not IMAGE_UNSUPPORTED.search(error):
+      return False
+    has_images = any(
+        isinstance(m.get("content"), list)
+        and any(p.get("type") == "image_url" for p in m["content"])
+        for m in self.messages
+    )
+    if not has_images:
+      return False
+    self.vision = False
+    for m in self.messages:
+      if isinstance(m.get("content"), list) and any(
+          p.get("type") == "image_url" for p in m["content"]
+      ):
+        m["content"] = (
+            "[images removed: this model endpoint does not support image"
+            " input; inspect files with bash instead]"
+        )
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1296,18 +1637,32 @@ class Agent:
     """Estimates prompt token count at four JSON characters per token.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    plus encrypted reasoning whose length does not track its token count, and
+    counts each `image_url` part as a flat `IMAGE_EST_TOKENS` estimate instead
+    of its base64 character length.
 
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+    total = 0
+    for m in self.messages:
+      content = m.get("content")
+      if isinstance(content, list):
+        images = sum(1 for p in content if p.get("type") == "image_url")
+        if images:
+          non_img = [p for p in content if p.get("type") != "image_url"]
+          stripped = {
+              k: (non_img if k == "content" else v)
+              for k, v in m.items()
+              if k != "output_items"
+          }
+          total += len(json.dumps(stripped)) // 4 + images * IMAGE_EST_TOKENS
+          continue
+      total += (
+          len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+          // 4
+      )
+    return total
 
   async def stream(
       self,
@@ -1315,6 +1670,7 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      effort_override: dict[str, Any] | None = None,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -1338,9 +1694,11 @@ class Agent:
     self.max_output = self.output_limit()
     reply = Reply()
 
+    effort = self.effort if effort_override is None else effort_override
+
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, messages, tool_choice, effort_override=effort)
         return
       stream = await client.chat.completions.create(
           model=MODEL,
@@ -1349,7 +1707,7 @@ class Agent:
           tool_choice=tool_choice,
           stream=True,
           stream_options={"include_usage": True},
-          **self.effort,
+          **effort,
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
@@ -1397,7 +1755,11 @@ class Agent:
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      effort_override: dict[str, Any] | None = None,
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -1411,12 +1773,15 @@ class Agent:
       reply: The `Reply` to populate as events arrive.
       messages: Conversation message list to send.
       tool_choice: `"auto"` or `"none"`.
+      effort_override: Optional replacement for `self.effort`.
 
     Raises:
       StreamCut: If the stream reports a transient error.
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
-    effort = self.effort.get("reasoning_effort")
+    effort = (
+        self.effort if effort_override is None else effort_override
+    ).get("reasoning_effort")
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
@@ -1523,6 +1888,7 @@ class Agent:
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
+          "read_image": self.read_image,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -1592,11 +1958,42 @@ class Agent:
     """
     data = await self.session.read_file(self.path(path))
     if b"\0" in data[:8192]:
+      if path.lower().endswith(IMAGE_EXTS):
+        return (
+            f"{path} is an image file ({len(data)} bytes); view it with"
+            " read_image"
+        )
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def read_image(
+      self,
+      path: str,
+      crop: list[float] | None = None,
+      grid: list[int] | None = None,
+      ruler: bool | None = None,
+      max_dim: int = IMAGE_MAX_DIM,
+  ) -> str:
+    """Reads an image file and queues overview/crop/tile views for the model.
+
+    The images are attached in a user message immediately after the turn's tool
+    responses so providers that forbid image content inside `role: "tool"`
+    messages accept them cleanly.
+    """
+    if not self.vision:
+      return (
+          f"cannot display {path}: this model endpoint does not support image"
+          " input; inspect it with bash (python3) instead"
+      )
+    data = await self.session.read_file(self.path(path))
+    summary, parts = render_image_views(
+        data, path, crop=crop, grid=grid, ruler=ruler, max_dim=max_dim
+    )
+    self._pending_images.extend(parts)
+    return summary
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -1658,6 +2055,20 @@ class Agent:
     )
     return [m for m in self.messages[last:] if m["role"] == "tool"]
 
+  def _unread_images(self) -> set[int]:
+    """Returns object ids of image-bearing user messages after last assistant."""
+    last = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=0,
+    )
+    return {
+        id(m)
+        for m in self.messages[last:]
+        if m["role"] == "user"
+        and isinstance(m.get("content"), list)
+        and any(p.get("type") == "image_url" for p in m["content"])
+    }
+
   async def compact(self, force: bool = False) -> bool:
     """Compacts conversation history without modifying unread tool results.
 
@@ -1674,16 +2085,24 @@ class Agent:
       `True` if any tool results were truncated or turns were summarized.
     """
     unread = {id(m) for m in self.unread()}
+    unread_imgs = self._unread_images()
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
     # with `force`, the endpoint's own count of the prompt wins when it is
     # larger: the estimate can run low
+    threshold = self.compact_at()
+    rearm = int(threshold * COMPACT_REARM_RATIO)
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
+    target_results = results if force else results[:-KEEP_RECENT_RESULTS]
+    if not force and size > rearm and len(results) > KEEP_RECENT_RESULTS:
+      # Trim in a larger batch up front so we do not bust prefix caching by
+      # cutting 1-2 tool results per turn once hovering near threshold.
+      target_results = results[:-COMPACT_MIN_KEEP_RESULTS]
+    for n, m in target_results:
+      if force and self.context_window and size <= threshold:
         break
       if len(m["content"]) > 600 and id(m) not in unread:
         size -= (len(m["content"]) - 400) // 4
@@ -1693,13 +2112,33 @@ class Agent:
             " ...]"
         )
         cuts.append(n)
+    img_msgs = [
+        (n, m)
+        for n, m in enumerate(self.messages)
+        if m["role"] == "user"
+        and isinstance(m.get("content"), list)
+        and any(p.get("type") == "image_url" for p in m["content"])
+    ]
+    for n, m in img_msgs if force else img_msgs[:-KEEP_RECENT_IMAGES]:
+      if force and self.context_window and size <= threshold:
+        break
+      if id(m) not in unread_imgs:
+        img_count = sum(1 for p in m["content"] if p.get("type") == "image_url")
+        labels = [
+            p["text"] for p in m["content"] if p.get("type") == "text"
+        ]
+        size -= img_count * IMAGE_EST_TOKENS
+        m["content"] = (
+            "[images removed to save context; call read_image again if needed]\n"
+            + "\n".join(labels)
+        )
+        cuts.append(n)
     if cuts:
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
+          (not force and self.prompt_tokens <= rearm)
+          or (force and (not self.context_window or self.prompt_tokens <= threshold))
       ):
         return True
     cut = len(self.messages) - 6
@@ -1714,6 +2153,7 @@ class Agent:
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
+          effort_override={},
       )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
